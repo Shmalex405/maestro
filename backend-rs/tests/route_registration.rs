@@ -12,6 +12,8 @@
 //!      A 401/403/422/500 is fine — proves the route is wired and the
 //!      handler executed (vs. axum's fall-through 404).
 //!
+//! Modules in `DORMANT_MODULES` are the exception: they must stay unmerged.
+//!
 //! The runtime test needs Postgres on `:5433` (same as the other backend-rs
 //! integration tests). See `tests/common/mod.rs`.
 
@@ -25,6 +27,18 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use common::prelude::*;
 use tower::ServiceExt;
+
+/// Modules kept in the tree but deliberately NOT merged into `build_router`.
+/// The tests below assert that these stay unreachable, so an entry can't
+/// outlive its reason: wiring one up fails until it is removed from this list.
+///
+/// - `chat`: the handlers return placeholder text with no LLM behind them.
+///   See the note in `build_router`.
+const DORMANT_MODULES: &[&str] = &["chat"];
+
+fn is_dormant(module: &str) -> bool {
+    DORMANT_MODULES.contains(&module)
+}
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -138,7 +152,10 @@ fn every_pub_mod_is_merged_in_build_router() {
     let merged = merged_modules();
     assert!(!declared.is_empty(), "no `pub mod` in routes/mod.rs?");
 
-    let missing: Vec<&String> = declared.iter().filter(|m| !merged.contains(*m)).collect();
+    let missing: Vec<&String> = declared
+        .iter()
+        .filter(|m| !merged.contains(*m) && !is_dormant(m))
+        .collect();
     assert!(
         missing.is_empty(),
         "modules declared but never `.merge()`'d in build_router:\n{}",
@@ -148,6 +165,22 @@ fn every_pub_mod_is_merged_in_build_router() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+#[test]
+fn dormant_modules_are_declared_but_not_merged() {
+    let declared = declared_modules();
+    let merged = merged_modules();
+    for module in DORMANT_MODULES {
+        assert!(
+            declared.contains(*module),
+            "`{module}` is listed as dormant but no longer exists; remove it from DORMANT_MODULES"
+        );
+        assert!(
+            !merged.contains(*module),
+            "`{module}` is merged in build_router; remove it from DORMANT_MODULES"
+        );
+    }
 }
 
 #[test]
@@ -242,14 +275,19 @@ async fn every_route_is_reachable() {
         //   - axum's router fallback: empty body (route literally not matched)
         //   - handler-returned 404 (`AppError::NotFound`): non-empty JSON body
         // Only the first means the route is missing from the router.
-        if status == StatusCode::NOT_FOUND && body_bytes.is_empty() {
+        let unrouted = status == StatusCode::NOT_FOUND && body_bytes.is_empty();
+        if is_dormant(&module) {
+            if !unrouted {
+                failures.push(format!("{method} {path} → {status} (dormant route is live)"));
+            }
+        } else if unrouted {
             failures.push(format!("{method} {path} → 404 (route not wired)"));
         }
     }
 
     assert!(
         failures.is_empty(),
-        "{} route(s) returned 404 — handlers exist in source but axum couldn't match them:\n{}",
+        "{} route(s) not wired as declared:\n{}",
         failures.len(),
         failures.join("\n")
     );
