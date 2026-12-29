@@ -79,7 +79,12 @@ docker cp "$ROOT/mcp-server/package-lock.json" "$KALI:/opt/pentest/mcp-server/pa
 # Place the test matrix where the gate's default search finds it (so the
 # test→tool→binary map resolves regardless of env-var inheritance via docker exec).
 docker cp "$ROOT/config/test-matrix.yml" "$KALI:/opt/pentest/config/test-matrix.yml"
-docker exec "$KALI" bash -lc 'cd /opt/pentest/mcp-server && npm ci --omit=dev'
+# npm 12+ skips install scripts that package.json's `allowScripts` doesn't list,
+# without failing. Load better-sqlite3 here so that shows up now, not as a
+# server that never becomes healthy.
+docker exec "$KALI" bash -lc 'cd /opt/pentest/mcp-server && npm ci --omit=dev \
+  && node -e "new (require(\"better-sqlite3\"))(\":memory:\")"' \
+  || { echo "MCP server dependencies did not install correctly (better-sqlite3 must load)"; exit 1; }
 docker exec -d -e TEST_MATRIX_PATH=/opt/pentest/config/test-matrix.yml "$KALI" \
   bash -lc 'cd /opt/pentest/mcp-server && nohup node dist/autonomous-runner.js > /tmp/mcp-server.log 2>&1 &'
 log "Wait for MCP server /health"
